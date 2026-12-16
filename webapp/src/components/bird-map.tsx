@@ -10,6 +10,10 @@ type SightingRead = {
   latitude: number;
   longitude: number;
   count: number;
+  custom_attrs?: {
+    original_rarity?: string | null;
+    is_rare?: boolean | null;
+  } | null;
 };
 
 type SpeciesRead = {
@@ -160,6 +164,7 @@ export function BirdMap() {
   const [durationDays, setDurationDays] = useState("7");
   const [selectedSpeciesId, setSelectedSpeciesId] = useState("all");
   const [viewportBounds, setViewportBounds] = useState<ViewportBounds | null>(null);
+  const [showHeatmap, setShowHeatmap] = useState(false);
 
   const [speciesCatalog, setSpeciesCatalog] = useState<SpeciesRead[]>([]);
   const [sightings, setSightings] = useState<SightingRead[]>([]);
@@ -271,18 +276,65 @@ export function BirdMap() {
           type: "FeatureCollection",
           features: [],
         },
+        cluster: true,
+        clusterMaxZoom: 14,
+        clusterRadius: 50,
       });
 
+      // Density view (hidden until toggled on). Weight falls back to 1 for
+      // cluster features, which don't carry the raw per-sighting count.
+      map.addLayer({
+        id: "sightings-heatmap",
+        type: "heatmap",
+        source: "sightings",
+        layout: { visibility: "none" },
+        paint: {
+          "heatmap-weight": [
+            "interpolate", ["linear"],
+            ["coalesce", ["get", "count"], 1],
+            1, 0.3, 25, 1,
+          ],
+          "heatmap-intensity": ["interpolate", ["linear"], ["zoom"], 5, 0.5, 10, 1, 15, 1.6],
+          "heatmap-radius": ["interpolate", ["linear"], ["zoom"], 5, 10, 10, 24, 15, 48],
+          "heatmap-color": [
+            "interpolate", ["linear"], ["heatmap-density"],
+            0, "rgba(40,101,75,0)",
+            0.2, "rgba(93,148,122,0.55)",
+            0.45, "rgba(201,138,45,0.7)",
+            0.7, "rgba(217,102,61,0.8)",
+            1, "rgba(184,58,75,0.9)",
+          ],
+          "heatmap-opacity": 0.85,
+        },
+      });
+
+      // Individual sightings: colored by rarity, sized by bird count.
       map.addLayer({
         id: "sightings-circle",
         type: "circle",
         source: "sightings",
+        filter: ["!", ["has", "point_count"]],
         paint: {
-          "circle-color": "#28654b",
-          "circle-radius": ["interpolate", ["linear"], ["zoom"], 8, 4, 13, 8, 16, 11],
-          "circle-stroke-width": 2,
+          "circle-color": [
+            "match",
+            ["coalesce", ["get", "rarity"], ""],
+            "never", "#be123c",
+            "veryrare", "#be123c",
+            "rare", "#ea580c",
+            "unusual", "#a16207",
+            "escaped", "#a16207",
+            "#155e75",
+          ],
+          // NOTE: "zoom" may only appear at the top level of an interpolate/
+          // step expression — the count-based sizing therefore lives in
+          // circle-stroke-width (halo thickness), not in the radius.
+          "circle-radius": ["interpolate", ["linear"], ["zoom"], 8, 5, 13, 9, 16, 13],
+          "circle-stroke-width": [
+            "interpolate", ["linear"], ["get", "count"],
+            1, 2, 5, 3, 25, 4.5, 100, 6,
+          ],
           "circle-stroke-color": "#fffdf6",
-          "circle-opacity": 0.85,
+          "circle-opacity": 0.95,
         },
       });
 
@@ -290,9 +342,46 @@ export function BirdMap() {
         id: "sightings-hit-area",
         type: "circle",
         source: "sightings",
+        filter: ["!", ["has", "point_count"]],
         paint: {
           "circle-radius": ["interpolate", ["linear"], ["zoom"], 8, 12, 13, 16, 16, 20],
           "circle-opacity": 0,
+        },
+      });
+
+      // Aggregated clusters (below max zoom) with a count label.
+      map.addLayer({
+        id: "sightings-clusters",
+        type: "circle",
+        source: "sightings",
+        filter: ["has", "point_count"],
+        paint: {
+          "circle-color": [
+            "step", ["get", "point_count"],
+            "#8fb8a0",
+            10, "#5d947a",
+            100, "#28654b",
+            500, "#1a4534",
+          ],
+          "circle-radius": ["step", ["get", "point_count"], 15, 10, 20, 100, 26, 500, 34],
+          "circle-stroke-width": 2,
+          "circle-stroke-color": "#fffdf6",
+          "circle-opacity": 0.9,
+        },
+      });
+
+      map.addLayer({
+        id: "sightings-cluster-count",
+        type: "symbol",
+        source: "sightings",
+        filter: ["has", "point_count"],
+        layout: {
+          "text-field": ["get", "point_count"],
+          "text-size": ["step", ["get", "point_count"], 12, 100, 14],
+          "text-font": ["Montserrat SemiBold", "Open Sans Bold", "Noto Sans Regular", "Noto Sans CJK JP Regular"],
+        },
+        paint: {
+          "text-color": "#fffdf6",
         },
       });
 
@@ -333,6 +422,41 @@ export function BirdMap() {
 
       map.on("mouseleave", "sightings-hit-area", () => {
         map.getCanvas().style.cursor = "";
+      });
+
+      map.on("mouseenter", "sightings-clusters", () => {
+        map.getCanvas().style.cursor = "pointer";
+      });
+
+      map.on("mouseleave", "sightings-clusters", () => {
+        map.getCanvas().style.cursor = "";
+      });
+
+      map.on("click", "sightings-clusters", async (event) => {
+        const feature = event.features?.[0] as MapGeoJSONFeature | undefined;
+        const clusterId = feature?.properties?.cluster_id;
+        if (!feature?.geometry || typeof clusterId !== "number") {
+          return;
+        }
+
+        const source = map.getSource("sightings") as GeoJSONSource | undefined;
+        if (!source) {
+          return;
+        }
+
+        const expansionZoom = Math.min(
+          await source.getClusterExpansionZoom(clusterId),
+          map.getMaxZoom(),
+        );
+        const geometry = feature.geometry;
+        if (geometry.type !== "Point") {
+          return;
+        }
+
+        map.easeTo({
+          center: geometry.coordinates as [number, number],
+          zoom: expansionZoom,
+        });
       });
 
       map.on("click", "sightings-hit-area", (event) => {
@@ -491,6 +615,7 @@ export function BirdMap() {
             commonName: species?.common_name ?? `Species #${sighting.species_id}`,
             scientificName: species?.scientific_name ?? "",
             count: sighting.count,
+            rarity: sighting.custom_attrs?.original_rarity ?? "",
             observedAt: formatObservedAt(sighting.observed_at),
           },
         };
@@ -509,6 +634,28 @@ export function BirdMap() {
       sightingsSource.setData(mapGeoJson);
     }
   }, [mapGeoJson, mapReady]);
+
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !mapReady) {
+      return;
+    }
+
+    const pointLayerIds = [
+      "sightings-circle",
+      "sightings-hit-area",
+      "sightings-clusters",
+      "sightings-cluster-count",
+    ];
+    for (const layerId of pointLayerIds) {
+      if (map.getLayer(layerId)) {
+        map.setLayoutProperty(layerId, "visibility", showHeatmap ? "none" : "visible");
+      }
+    }
+    if (map.getLayer("sightings-heatmap")) {
+      map.setLayoutProperty("sightings-heatmap", "visibility", showHeatmap ? "visible" : "none");
+    }
+  }, [showHeatmap, mapReady]);
 
   useEffect(() => {
     const map = mapRef.current;
@@ -566,13 +713,25 @@ export function BirdMap() {
             ) : null}
           </div>
 
-          <button
-            type="button"
-            onClick={requestLocation}
-            className="absolute bottom-3 right-3 rounded-full border border-accent/30 bg-accent px-4 py-2 text-sm font-medium text-white shadow-lg transition active:scale-95"
-          >
-            Recenter
-          </button>
+          <div className="absolute bottom-3 right-3 flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setShowHeatmap((current) => !current);
+              }}
+              aria-pressed={showHeatmap}
+              className="rounded-full border border-accent/30 bg-surface/95 px-4 py-2 text-sm font-medium text-accent shadow-lg transition active:scale-95"
+            >
+              {showHeatmap ? "Points" : "Heatmap"}
+            </button>
+            <button
+              type="button"
+              onClick={requestLocation}
+              className="rounded-full border border-accent/30 bg-accent px-4 py-2 text-sm font-medium text-white shadow-lg transition active:scale-95"
+            >
+              Recenter
+            </button>
+          </div>
         </section>
 
         <section className="rise-in mt-3 rounded-2xl border border-border/80 bg-surface/95 p-4 shadow-[0_12px_30px_rgba(25,45,35,0.1)] lg:mx-auto lg:w-full lg:max-w-2xl">
