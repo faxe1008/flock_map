@@ -34,6 +34,7 @@ type ViewportBounds = {
 type FetchWindow = {
   bounds: ViewportBounds;
   durationKey: string;
+  speciesKey: string;
 };
 
 const DEFAULT_CENTER: [number, number] = [13.405, 52.52];
@@ -394,11 +395,12 @@ export function BirdMap() {
     const loadSightings = async () => {
       const lastFetchWindow = lastFetchWindowRef.current;
       const durationMatches = lastFetchWindow?.durationKey === durationDays;
+      const speciesMatches = lastFetchWindow?.speciesKey === selectedSpeciesId;
       const viewportCovered = lastFetchWindow
         ? isViewportCoveredByBounds(viewportBounds, lastFetchWindow.bounds)
         : false;
 
-      if (durationMatches && viewportCovered) {
+      if (durationMatches && speciesMatches && viewportCovered) {
         return;
       }
 
@@ -419,6 +421,13 @@ export function BirdMap() {
         params.set("duration_seconds", String(Number(durationDays) * 86400));
       }
 
+      // Species filtering happens server-side so the row limit applies per
+      // species instead of globally (otherwise rare species can fall outside
+      // the newest-N window and never show up at all).
+      if (selectedSpeciesId !== "all") {
+        params.set("species_id", selectedSpeciesId);
+      }
+
       const response = await fetch(`/api/sightings/viewport?${params.toString()}`, {
         signal: controller.signal,
         cache: "no-store",
@@ -433,6 +442,7 @@ export function BirdMap() {
       lastFetchWindowRef.current = {
         bounds: requestBounds,
         durationKey: durationDays,
+        speciesKey: selectedSpeciesId,
       };
     };
 
@@ -450,20 +460,11 @@ export function BirdMap() {
     return () => {
       controller.abort();
     };
-  }, [viewportBounds, durationDays]);
+  }, [viewportBounds, durationDays, selectedSpeciesId]);
 
   const speciesById = useMemo(() => {
     return new Map(speciesCatalog.map((species) => [species.id, species]));
   }, [speciesCatalog]);
-
-  const filteredSightings = useMemo(() => {
-    if (selectedSpeciesId === "all") {
-      return sightings;
-    }
-
-    const speciesId = Number(selectedSpeciesId);
-    return sightings.filter((sighting) => sighting.species_id === speciesId);
-  }, [selectedSpeciesId, sightings]);
 
   const speciesOptions = useMemo(() => {
     return [...speciesCatalog].sort((left, right) => {
@@ -474,7 +475,7 @@ export function BirdMap() {
   const mapGeoJson = useMemo(() => {
     return {
       type: "FeatureCollection" as const,
-      features: filteredSightings.map((sighting) => {
+      features: sightings.map((sighting) => {
         const species = speciesById.get(sighting.species_id);
 
         return {
@@ -495,7 +496,7 @@ export function BirdMap() {
         };
       }),
     };
-  }, [filteredSightings, speciesById]);
+  }, [sightings, speciesById]);
 
   useEffect(() => {
     const map = mapRef.current;
@@ -619,7 +620,7 @@ export function BirdMap() {
 
           <div className="mt-4 flex items-center justify-between rounded-xl bg-accent-soft/70 px-3 py-2 text-sm">
             <span className="text-ink-muted">Visible sightings</span>
-            <span className="font-semibold text-accent">{filteredSightings.length}</span>
+            <span className="font-semibold text-accent">{sightings.length}</span>
           </div>
 
           {locationError ? <p className="mt-3 text-sm text-danger">{locationError}</p> : null}

@@ -1,3 +1,5 @@
+from typing import Any
+
 from fastapi import APIRouter, HTTPException, Query
 from tortoise import connections
 from tortoise.exceptions import IntegrityError
@@ -109,47 +111,50 @@ async def sightings_nearby(
     radius_m: float = Query(default=5000, gt=0, le=50000),
     limit: int = Query(default=50, ge=1, le=500),
     duration_seconds: int | None = Query(default=None, gt=0, le=7776000, description="Only sightings from the last X seconds (max 90 days)"),
+    species_id: int | None = Query(default=None, description="Only sightings of this species"),
 ):
     """Return sightings within *radius_m* metres of the given point.
     If duration_seconds is specified, only return sightings from the last X seconds.
+    If species_id is specified, only return sightings of that species.
     Results are ordered by duration (most recent first) if duration filter is used,
     otherwise ordered by distance (nearest first).
     """
     conn = connections.get("default")
-    
-    # Build the SQL query based on whether duration filtering is requested
+
+    # Optional filters are appended after the spatial predicate; placeholders
+    # are numbered dynamically so the parameter list always stays in sync.
+    select_parts = [
+        "s.*",
+        "ST_Distance(s.geog, ST_SetSRID(ST_MakePoint($1, $2), 4326)::geography) AS distance_m",
+    ]
+    conditions = [
+        "ST_DWithin(s.geog, ST_SetSRID(ST_MakePoint($1, $2), 4326)::geography, $3)",
+    ]
+    params: list[Any] = [longitude, latitude, radius_m]
+
     if duration_seconds:
-        # With duration filtering: calculate seconds_ago and filter by time
-        sql = """
-        SELECT s.*,
-               ST_Distance(s.geog, ST_SetSRID(ST_MakePoint($1, $2), 4326)::geography) AS distance_m,
-               EXTRACT(EPOCH FROM (NOW() - s.observed_at)) AS seconds_ago
+        select_parts.append("EXTRACT(EPOCH FROM (NOW() - s.observed_at)) AS seconds_ago")
+        params.append(duration_seconds)
+        conditions.append(f"s.observed_at >= NOW() - make_interval(secs => ${len(params)})")
+
+    if species_id is not None:
+        params.append(species_id)
+        conditions.append(f"s.species_id = ${len(params)}")
+
+    params.append(limit)
+    order_by = "s.observed_at DESC" if duration_seconds else "distance_m"
+    sql = f"""
+        SELECT {", ".join(select_parts)}
           FROM sighting s
-         WHERE ST_DWithin(s.geog, ST_SetSRID(ST_MakePoint($1, $2), 4326)::geography, $3)
-           AND s.observed_at >= NOW() - make_interval(secs => $4)
-         ORDER BY s.observed_at DESC
-         LIMIT $5
-        """
-        rows = await conn.execute_query_dict(
-            sql,
-            [longitude, latitude, radius_m, duration_seconds, limit],
-        )
+         WHERE {" AND ".join(conditions)}
+         ORDER BY {order_by}
+         LIMIT ${len(params)}
+    """
+    rows = await conn.execute_query_dict(sql, params)
+
+    if duration_seconds:
         return [_dict_to_read(r, distance_m=r["distance_m"], seconds_ago=r["seconds_ago"]) for r in rows]
-    else:
-        # Without duration filtering: original behavior (ordered by distance)
-        sql = """
-        SELECT s.*,
-               ST_Distance(s.geog, ST_SetSRID(ST_MakePoint($1, $2), 4326)::geography) AS distance_m
-          FROM sighting s
-         WHERE ST_DWithin(s.geog, ST_SetSRID(ST_MakePoint($1, $2), 4326)::geography, $3)
-         ORDER BY distance_m
-         LIMIT $4
-        """
-        rows = await conn.execute_query_dict(
-            sql,
-            [longitude, latitude, radius_m, limit],
-        )
-        return [_dict_to_read(r, distance_m=r["distance_m"]) for r in rows]
+    return [_dict_to_read(r, distance_m=r["distance_m"]) for r in rows]
 
 
 # ---- Viewport (bounding-box) query ----------------------------------------
@@ -162,50 +167,48 @@ async def sightings_viewport(
     ne_lon: float = Query(ge=-180, le=180),
     limit: int = Query(default=200, ge=1, le=2000),
     duration_seconds: int | None = Query(default=None, gt=0, le=7776000, description="Only sightings from the last X seconds (max 90 days)"),
+    species_id: int | None = Query(default=None, description="Only sightings of this species"),
 ):
     """Return sightings within the given map viewport (bounding box).
     If duration_seconds is specified, only return sightings from the last X seconds.
+    If species_id is specified, only return sightings of that species.
     Results are always ordered by observation time (most recent first).
     """
     conn = connections.get("default")
-    
-    # Build the SQL query based on whether duration filtering is requested
+
+    # Optional filters are appended after the spatial predicate; placeholders
+    # are numbered dynamically so the parameter list always stays in sync.
+    select_parts = ["s.*"]
+    conditions = [
+        """ST_Covers(
+               ST_MakeEnvelope($1, $2, $3, $4, 4326)::geography,
+               s.geog
+             )""",
+    ]
+    params: list[Any] = [sw_lon, sw_lat, ne_lon, ne_lat]
+
     if duration_seconds:
-        # With duration filtering: calculate seconds_ago and filter by time
-        sql = """
-        SELECT s.*,
-               EXTRACT(EPOCH FROM (NOW() - s.observed_at)) AS seconds_ago
+        select_parts.append("EXTRACT(EPOCH FROM (NOW() - s.observed_at)) AS seconds_ago")
+        params.append(duration_seconds)
+        conditions.append(f"s.observed_at >= NOW() - make_interval(secs => ${len(params)})")
+
+    if species_id is not None:
+        params.append(species_id)
+        conditions.append(f"s.species_id = ${len(params)}")
+
+    params.append(limit)
+    sql = f"""
+        SELECT {", ".join(select_parts)}
           FROM sighting s
-         WHERE ST_Covers(
-                 ST_MakeEnvelope($1, $2, $3, $4, 4326)::geography,
-                 s.geog
-               )
-           AND s.observed_at >= NOW() - make_interval(secs => $5)
+         WHERE {" AND ".join(conditions)}
          ORDER BY s.observed_at DESC
-         LIMIT $6
-        """
-        rows = await conn.execute_query_dict(
-            sql,
-            [sw_lon, sw_lat, ne_lon, ne_lat, duration_seconds, limit],
-        )
+         LIMIT ${len(params)}
+    """
+    rows = await conn.execute_query_dict(sql, params)
+
+    if duration_seconds:
         return [_dict_to_read(r, seconds_ago=r["seconds_ago"]) for r in rows]
-    else:
-        # Without duration filtering: original behavior
-        sql = """
-        SELECT s.*
-          FROM sighting s
-         WHERE ST_Covers(
-                 ST_MakeEnvelope($1, $2, $3, $4, 4326)::geography,
-                 s.geog
-               )
-         ORDER BY s.observed_at DESC
-         LIMIT $5
-        """
-        rows = await conn.execute_query_dict(
-            sql,
-            [sw_lon, sw_lat, ne_lon, ne_lat, limit],
-        )
-        return [_dict_to_read(r) for r in rows]
+    return [_dict_to_read(r) for r in rows]
 
 
 # ---- Single sighting (parameterised — must be LAST) -----------------------
