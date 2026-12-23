@@ -1,3 +1,4 @@
+from datetime import datetime
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query
@@ -168,12 +169,22 @@ async def sightings_viewport(
     limit: int = Query(default=200, ge=1, le=2000),
     duration_seconds: int | None = Query(default=None, gt=0, le=7776000, description="Only sightings from the last X seconds (max 90 days)"),
     species_id: int | None = Query(default=None, description="Only sightings of this species"),
+    before_observed_at: datetime | None = Query(default=None, description="Fetch sightings older than this observation time"),
+    before_id: int | None = Query(default=None, gt=0, description="ID tie-breaker for the pagination cursor"),
 ):
     """Return sightings within the given map viewport (bounding box).
     If duration_seconds is specified, only return sightings from the last X seconds.
     If species_id is specified, only return sightings of that species.
-    Results are always ordered by observation time (most recent first).
+    Results are always ordered by observation time (most recent first). Pass
+    ``before_observed_at`` and ``before_id`` from the last result to fetch the
+    next page without skipping sightings that share the same observation time.
     """
+    if (before_observed_at is None) != (before_id is None):
+        raise HTTPException(
+            422,
+            "before_observed_at and before_id must be provided together",
+        )
+
     conn = connections.get("default")
 
     # Optional filters are appended after the spatial predicate; placeholders
@@ -196,12 +207,18 @@ async def sightings_viewport(
         params.append(species_id)
         conditions.append(f"s.species_id = ${len(params)}")
 
+    if before_observed_at is not None and before_id is not None:
+        params.extend([before_observed_at, before_id])
+        conditions.append(
+            f"(s.observed_at, s.id) < (${len(params) - 1}, ${len(params)})"
+        )
+
     params.append(limit)
     sql = f"""
         SELECT {", ".join(select_parts)}
           FROM sighting s
          WHERE {" AND ".join(conditions)}
-         ORDER BY s.observed_at DESC
+         ORDER BY s.observed_at DESC, s.id DESC
          LIMIT ${len(params)}
     """
     rows = await conn.execute_query_dict(sql, params)

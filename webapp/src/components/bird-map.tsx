@@ -43,6 +43,7 @@ type FetchWindow = {
 
 const DEFAULT_CENTER: [number, number] = [13.405, 52.52];
 const MAP_STYLE = "https://basemaps.cartocdn.com/gl/voyager-gl-style/style.json";
+const SIGHTINGS_PAGE_SIZE = 2000;
 
 function isViewportCoveredByBounds(viewport: ViewportBounds, bounds: ViewportBounds): boolean {
   return (
@@ -538,7 +539,7 @@ export function BirdMap() {
         sw_lon: String(requestBounds.swLon),
         ne_lat: String(requestBounds.neLat),
         ne_lon: String(requestBounds.neLon),
-        limit: "500",
+        limit: String(SIGHTINGS_PAGE_SIZE),
       });
 
       if (durationDays !== "all") {
@@ -552,17 +553,43 @@ export function BirdMap() {
         params.set("species_id", selectedSpeciesId);
       }
 
-      const response = await fetch(`/api/sightings/viewport?${params.toString()}`, {
-        signal: controller.signal,
-        cache: "no-store",
-      });
+      const allSightings: SightingRead[] = [];
+      let beforeObservedAt: string | null = null;
+      let beforeId: number | null = null;
 
-      if (!response.ok) {
-        throw new Error("Unable to load sightings.");
+      while (true) {
+        const pageParams = new URLSearchParams(params);
+        if (beforeObservedAt !== null && beforeId !== null) {
+          pageParams.set("before_observed_at", beforeObservedAt);
+          pageParams.set("before_id", String(beforeId));
+        }
+
+        const response = await fetch(`/api/sightings/viewport?${pageParams.toString()}`, {
+          signal: controller.signal,
+          cache: "no-store",
+        });
+
+        if (!response.ok) {
+          throw new Error("Unable to load sightings.");
+        }
+
+        const page = (await response.json()) as SightingRead[];
+        allSightings.push(...page);
+
+        if (page.length < SIGHTINGS_PAGE_SIZE) {
+          break;
+        }
+
+        const lastSighting = page[page.length - 1];
+        beforeObservedAt = lastSighting.observed_at;
+        beforeId = lastSighting.id;
       }
 
-      const payload = (await response.json()) as SightingRead[];
-      setSightings(payload);
+      if (controller.signal.aborted) {
+        return;
+      }
+
+      setSightings(allSightings);
       lastFetchWindowRef.current = {
         bounds: requestBounds,
         durationKey: durationDays,
@@ -578,7 +605,9 @@ export function BirdMap() {
         }
       })
       .finally(() => {
-        setIsLoadingSightings(false);
+        if (!controller.signal.aborted) {
+          setIsLoadingSightings(false);
+        }
       });
 
     return () => {
